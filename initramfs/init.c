@@ -867,6 +867,14 @@ static int try_switch_root(void)
 		}
 	}
 
+	/* Keep /tmp on UFS (/) instead of RAM tmpfs without modifying userdata /etc */
+	if (symlink("/dev/null", "/newroot/run/systemd/system/tmp.mount") != 0 && errno != EEXIST)
+		log_kmsg("lemonades-init: mask tmp.mount failed: %s\n", strerror(errno));
+	mkdir_p("/newroot/tmp");
+	chmod("/newroot/tmp", 01777);
+	mkdir_p("/newroot/run/tmpfiles.d");
+	write_file_str("/newroot/run/tmpfiles.d/tmp.conf", "D! /tmp 1777 root root 7d\n");
+
 	ensure_ssh_access();
 	ensure_subid_ranges();
 	ensure_audio_config();
