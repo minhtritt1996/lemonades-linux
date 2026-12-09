@@ -805,6 +805,10 @@ static void ensure_watchdog_and_recovery(void)
 		"RebootWatchdogSec=1min\n";
 
 	write_file_str("/proc/sys/kernel/panic_on_rcu_stall", "1\n");
+	write_file_str("/proc/sys/kernel/hardlockup_panic", "1\n");
+	/* Avoid UFS clk-gating / runtime-PM RPMH bursts (ufshcd_ungate_work) */
+	write_file_str("/sys/bus/platform/devices/1d84000.ufshc/clkgate_enable", "0\n");
+	write_file_str("/sys/bus/platform/devices/1d84000.ufshc/power/control", "on\n");
 	mkdir_p("/newroot/etc/systemd/system.conf.d");
 	write_newroot_file("/newroot/etc/systemd/system.conf.d/99-lemonades-watchdog.conf",
 			   wdt_conf, sizeof(wdt_conf) - 1);
