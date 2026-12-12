@@ -1,0 +1,10 @@
+ACTION!="add|change|move|bind", GOTO="mm_lemonades_end"
+
+# Bind SDX55M MHI IP_HW0 net interface into qcom-soc (with qrtr3)
+SUBSYSTEM=="net", KERNEL=="mhi_hwip0", ENV{ID_MM_QCOM_SOC}="1", ENV{ID_MM_PHYSDEV_UID}="qcom-soc", ENV{ID_MM_CANDIDATE}="1"
+
+# Ignore unused/non-responsive MHI wwan chardevs and IP_SW0
+SUBSYSTEM=="net", KERNEL=="mhi_swip0", ENV{ID_MM_PORT_IGNORE}="1"
+SUBSYSTEM=="wwan", KERNEL=="wwan0*", ENV{ID_MM_PORT_IGNORE}="1"
+
+LABEL="mm_lemonades_end"

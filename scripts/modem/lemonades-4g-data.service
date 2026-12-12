@@ -1,0 +1,13 @@
+[Unit]
+Description=OnePlus 9R SDX55M 4G/LTE persistent data bearer (rmnet_data0)
+After=lemonades-sdx55-modem.service network.target
+Wants=lemonades-sdx55-modem.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/lemonades-4g-data
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -23,7 +23,7 @@ for arg in "$@"; do
 done
 
 SRC="$ROOT/scripts/modem"
-for f in sahara_fw_loader.py lemonades-sdx55-modem.sh verify-modem.sh; do
+for f in sahara_fw_loader.py lemonades-sdx55-modem.sh verify-modem.sh lemonades-4g-data.py lemonades-4g-data.service 78-mm-lemonades-sdx55m.rules; do
 	[ -f "$SRC/$f" ] || { echo "ERROR: missing $SRC/$f" >&2; exit 1; }
 done
 
@@ -35,12 +35,17 @@ scp_to "$SRC/sahara_fw_loader.py" /usr/local/sbin/lemonades-sdx55-sahara
 scp_to "$SRC/lemonades-sdx55-modem.sh" /usr/local/sbin/lemonades-sdx55-modem.sh
 scp_to "$SRC/verify-modem.sh" /usr/local/sbin/lemonades-sdx55-verify
 scp_to "$SRC/lemonades-sdx55-modem.service" /etc/systemd/system/lemonades-sdx55-modem.service
-ssh_do 'chmod 755 /usr/local/sbin/lemonades-sdx55-sahara /usr/local/sbin/lemonades-sdx55-modem.sh /usr/local/sbin/lemonades-sdx55-verify
+scp_to "$SRC/lemonades-4g-data.py" /usr/local/sbin/lemonades-4g-data
+scp_to "$SRC/lemonades-4g-data.service" /etc/systemd/system/lemonades-4g-data.service
+scp_to "$SRC/78-mm-lemonades-sdx55m.rules" /etc/udev/rules.d/78-mm-lemonades-sdx55m.rules
+ssh_do 'chmod 755 /usr/local/sbin/lemonades-sdx55-sahara /usr/local/sbin/lemonades-sdx55-modem.sh /usr/local/sbin/lemonades-sdx55-verify /usr/local/sbin/lemonades-4g-data
+	udevadm control --reload-rules
+	udevadm trigger --subsystem-match=net --subsystem-match=wwan
 	systemctl daemon-reload
 	mkdir -p /var/lib/lemonades-sdx55/efs'
 
 if [ "$ENABLE" = 1 ]; then
-	ssh_do 'systemctl enable --now lemonades-sdx55-modem.service && systemctl --no-pager --lines=0 status lemonades-sdx55-modem.service'
+	ssh_do 'systemctl enable --now lemonades-sdx55-modem.service lemonades-4g-data.service && systemctl --no-pager --lines=0 status lemonades-sdx55-modem.service lemonades-4g-data.service'
 else
 	echo "installed (unit left disabled; pass --enable to start it)"
 fi
