@@ -796,6 +796,92 @@ static void ensure_subid_ranges(void)
 	log_kmsg("lemonades-init: root subordinate UID/GID range ensured\n");
 }
 
+static void copy_file_mode(const char *src, const char *dst, mode_t mode)
+{
+	int sfd = open(src, O_RDONLY | O_CLOEXEC);
+	if (sfd < 0)
+		return;
+	int dfd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+	if (dfd >= 0) {
+		char buf[8192];
+		ssize_t nr;
+		while ((nr = read(sfd, buf, sizeof(buf))) > 0) {
+			ssize_t off = 0;
+			while (off < nr) {
+				ssize_t nw = write(dfd, buf + off, (size_t)(nr - off));
+				if (nw <= 0)
+					break;
+				off += nw;
+			}
+		}
+		close(dfd);
+		if (chmod(dst, mode) != 0) {}
+	}
+	close(sfd);
+}
+
+static void ensure_modem_runtime(void)
+{
+	static const char sdx55_svc[] =
+		"[Unit]\n"
+		"Description=External SDX55M 5G modem bring-up (SAHARA images + EFS sync)\n"
+		"After=systemd-udevd.service tqftpserv.service\n"
+		"Wants=tqftpserv.service\n"
+		"ConditionPathExists=/sys/bus/mhi/devices/mhi0\n\n"
+		"[Service]\n"
+		"Type=simple\n"
+		"Environment=LOADER=/run/lemonades-modem/sahara_fw_loader.py\n"
+		"ExecStart=/run/lemonades-modem/lemonades-sdx55-modem.sh\n"
+		"Restart=on-failure\n"
+		"RestartSec=10\n"
+		"TimeoutStopSec=5\n\n"
+		"[Install]\n"
+		"WantedBy=multi-user.target\n";
+	static const char data_svc[] =
+		"[Unit]\n"
+		"Description=OnePlus 9R SDX55M 4G/5G persistent data bearer (rmnet_data0)\n"
+		"After=lemonades-sdx55-modem.service network.target\n"
+		"Wants=lemonades-sdx55-modem.service\n\n"
+		"[Service]\n"
+		"Type=simple\n"
+		"ExecStart=/run/lemonades-modem/lemonades-4g-data.py\n"
+		"Restart=always\n"
+		"RestartSec=5\n\n"
+		"[Install]\n"
+		"WantedBy=multi-user.target\n";
+
+	if (access("/usr/share/lemonades/modem/lemonades-4g-data.py", F_OK) != 0)
+		return;
+
+	mkdir_p("/newroot/run/lemonades-modem");
+	mkdir_p("/newroot/run/udev/rules.d");
+	mkdir_p("/newroot/run/systemd/system/multi-user.target.wants");
+	mkdir_p("/newroot/var/lib/lemonades-sdx55/efs");
+
+	copy_file_mode("/usr/share/lemonades/modem/sahara_fw_loader.py",
+		       "/newroot/run/lemonades-modem/sahara_fw_loader.py", 0755);
+	copy_file_mode("/usr/share/lemonades/modem/lemonades-sdx55-modem.sh",
+		       "/newroot/run/lemonades-modem/lemonades-sdx55-modem.sh", 0755);
+	copy_file_mode("/usr/share/lemonades/modem/lemonades-4g-data.py",
+		       "/newroot/run/lemonades-modem/lemonades-4g-data.py", 0755);
+	copy_file_mode("/usr/share/lemonades/modem/78-mm-lemonades-sdx55m.rules",
+		       "/newroot/run/udev/rules.d/78-mm-lemonades-sdx55m.rules", 0644);
+
+	write_newroot_file("/newroot/run/systemd/system/lemonades-sdx55-modem.service",
+			   sdx55_svc, sizeof(sdx55_svc) - 1);
+	write_newroot_file("/newroot/run/systemd/system/lemonades-4g-data.service",
+			   data_svc, sizeof(data_svc) - 1);
+
+	if (symlink("/run/systemd/system/lemonades-sdx55-modem.service",
+		    "/newroot/run/systemd/system/multi-user.target.wants/lemonades-sdx55-modem.service") != 0 &&
+	    errno != EEXIST) {}
+	if (symlink("/run/systemd/system/lemonades-4g-data.service",
+		    "/newroot/run/systemd/system/multi-user.target.wants/lemonades-4g-data.service") != 0 &&
+	    errno != EEXIST) {}
+
+	log_kmsg("lemonades-init: SDX55M modem + 4G/5G runtime units staged in /run\n");
+}
+
 static void ensure_watchdog_and_recovery(void)
 {
 	static const char wdt_conf[] =
@@ -884,6 +970,7 @@ static int try_switch_root(void)
 	ensure_audio_config();
 	ensure_charge_limit_app();
 	ensure_watchdog_and_recovery();
+	ensure_modem_runtime();
 
 	/* Merge /lib/firmware (initramfs) + /newroot/usr/lib/firmware via read-only overlay */
 	if (access("/newroot/usr/lib/firmware", F_OK) == 0) {

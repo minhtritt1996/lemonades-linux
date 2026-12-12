@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Persistent 4G/LTE data bearer manager for OnePlus 9R SDX55M via AF_QRTR + rmnet."""
+"""Persistent 4G/LTE data bearer manager for OnePlus 9R SDX55M via pure AF_QRTR + rmnet."""
 import ipaddress
 import os
-import re
 import signal
 import socket
 import struct
@@ -11,13 +10,20 @@ import sys
 import time
 
 AF_QRTR = getattr(socket, "AF_QRTR", 42)
-DEFAULT_AID = "A0:00:00:00:87:10:02:FF:FF:FF:FF:89"
+DEFAULT_AID = bytes.fromhex("A0000000871002FFFFFFFF89")
 MODEM_APN = os.environ.get("MODEM_APN", "").strip()
 MODEM_METRIC = int(os.environ.get("MODEM_METRIC", "700"))
 MODEM_MUX_ID = int(os.environ.get("MODEM_MUX_ID", "1"))
 MODEM_EP_IFACE = int(os.environ.get("MODEM_EP_IFACE", "4"))
 RMNET_DEV = "rmnet_data0"
 MHI_DEV = "mhi_hwip0"
+
+# QMI service IDs on QRTR node 3
+SVC_WDS = 1
+SVC_DMS = 2
+SVC_NAS = 3
+SVC_UIM = 11
+SVC_WDA = 26
 
 stop_requested = False
 
@@ -47,59 +53,194 @@ def sleep_check(seconds: float) -> bool:
     return not stop_requested
 
 
-def find_wds_port() -> int | None:
+def tlv(t: int, v: bytes) -> bytes:
+    return struct.pack("<BH", t, len(v)) + v
+
+
+def parse_tlvs(buf: bytes) -> dict[int, bytes]:
+    res: dict[int, bytes] = {}
+    i = 0
+    while i + 3 <= len(buf):
+        t, l = struct.unpack_from("<BH", buf, i)
+        res[t] = buf[i + 3 : i + 3 + l]
+        i += 3 + l
+    return res
+
+
+def result_ok(tlvs: dict[int, bytes]) -> tuple[bool, int]:
+    r = tlvs.get(0x02, b"\x01\x00\x00\x00")
+    status, err = struct.unpack("<HH", r[:4])
+    return status == 0, err
+
+
+class QrtrQmiClient:
+    def __init__(self, port: int, timeout: float = 15.0):
+        self.port = port
+        self.sock = socket.socket(AF_QRTR, socket.SOCK_DGRAM)
+        self.sock.settimeout(timeout)
+        self.txn = 0
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args) -> None:
+        self.close()
+
+    def req(self, msg_id: int, body: bytes = b"") -> dict[int, bytes]:
+        self.txn = (self.txn + 1) & 0xFFFF or 1
+        pkt = struct.pack("<BHHH", 0x00, self.txn, msg_id, len(body)) + body
+        self.sock.sendto(pkt, (3, self.port))
+        while True:
+            data, _ = self.sock.recvfrom(4096)
+            if len(data) < 7:
+                continue
+            _flags, r_txn, r_msg, r_len = struct.unpack_from("<BHHH", data, 0)
+            if r_txn == self.txn and r_msg == msg_id:
+                return parse_tlvs(data[7 : 7 + r_len])
+
+
+def find_qrtr_ports() -> dict[int, int]:
+    ports: dict[int, int] = {}
     try:
         out = run_cmd(["qrtr-lookup"], timeout=10).stdout
     except Exception:
-        return None
+        return ports
     for line in out.splitlines():
         parts = line.split()
-        if len(parts) >= 5 and parts[0] == "1" and parts[3] == "3":
-            return int(parts[4])
-    return None
+        if len(parts) >= 5 and parts[0].isdigit() and parts[3] == "3":
+            ports[int(parts[0])] = int(parts[4])
+    return ports
 
 
-def wait_for_modem_ready() -> int | None:
+def wait_for_modem_ready() -> dict[int, int] | None:
+    needed = {SVC_WDS, SVC_DMS, SVC_NAS, SVC_UIM, SVC_WDA}
     while not stop_requested:
-        port = find_wds_port()
-        if port is not None and os.path.exists(f"/sys/class/net/{MHI_DEV}"):
-            return port
+        ports = find_qrtr_ports()
+        if needed.issubset(ports) and os.path.exists(f"/sys/class/net/{MHI_DEV}"):
+            return ports
         sleep_check(3)
     return None
 
 
-def ensure_online_and_registered() -> bool:
-    r = run_cmd(["qmicli", "-d", "qrtr://3", "--dms-set-operating-mode=online"], timeout=20)
-    if r.returncode != 0:
-        log(f"dms-set-operating-mode failed: {(r.stderr or r.stdout).strip()}")
+def dms_set_online(dms_port: int) -> bool:
+    with QrtrQmiClient(dms_port) as c:
+        cur = c.req(0x002D)
+        mode = (
+            cur[0x01][0]
+            if result_ok(cur)[0] and 0x01 in cur and len(cur[0x01]) >= 1
+            else None
+        )
+        if mode == 0:
+            return True
+
+        tlvs = c.req(0x002E, tlv(0x01, b"\x00"))
+        ok, err = result_ok(tlvs)
+        if ok:
+            return True
+
+        if err == 52:
+            log(f"DMS SetOperatingMode(online) returned err=52 (DeviceNotReady, mode={mode}), waiting for modem/EFS sync...")
+            return False
+
+        log(f"DMS SetOperatingMode(online) failed: err={err} (mode={mode})")
         return False
 
-    # Detect USIM AID dynamically from UIM card status
-    aid = DEFAULT_AID
-    uim = run_cmd(["qmicli", "-d", "qrtr://3", "--uim-get-card-status"], timeout=15)
-    m = re.search(r"AID:\s*'([0-9A-Fa-f:]+)'", uim.stdout)
-    if m:
-        aid = m.group(1)
 
-    prov = run_cmd(
-        [
-            "qmicli",
-            "-d",
-            "qrtr://3",
-            f"--uim-change-provisioning-session=session-type=primary-gw-provisioning,activate=yes,slot=1,aid={aid}",
-        ],
-        timeout=20,
-    )
-    if prov.returncode != 0:
-        err = (prov.stderr or prov.stdout).strip()
-        if "NoEffect" not in err:
-            log(f"uim-change-provisioning-session warning: {err}")
+def kick_modemmanager_if_needed() -> None:
+    marker = "/run/lemonades-modem/.mm-kicked"
+    if os.path.exists(marker):
+        return
+    try:
+        active = run_cmd(["systemctl", "is-active", "ModemManager.service"], timeout=5)
+        if active.stdout.strip() != "active":
+            return
+        lst = run_cmd(["mmcli", "-L"], timeout=5)
+        if "No modems were found" in (lst.stdout + lst.stderr):
+            log("ModemManager missed qrtr3/mhi_hwip0 at boot, restarting ModemManager...")
+            run_cmd(["systemctl", "restart", "ModemManager.service"], timeout=25)
+            sleep_check(5)
+        open(marker, "w").close()
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        log(f"ModemManager check skipped: {exc}")
+
+
+def uim_get_slot1_aid(uim_port: int) -> bytes:
+    with QrtrQmiClient(uim_port) as c:
+        tlvs = c.req(0x002F)
+        ok, _ = result_ok(tlvs)
+        if not ok or 0x10 not in tlvs:
+            return DEFAULT_AID
+        buf = tlvs[0x10]
+        if len(buf) < 5:
+            return DEFAULT_AID
+        # TLV 0x10: index_gw_pri(1), index_1x_pri(1), index_gw_sec(1), index_1x_sec(1), num_slots(1)
+        off = 4
+        num_slots = buf[off]
+        off += 1
+        if num_slots < 1 or off + 5 > len(buf):
+            return DEFAULT_AID
+        # Slot 1: card_state(1), upin_state(1), upin_retries(1), upuk_retries(1), error_code(1), num_apps(1)
+        if off + 6 > len(buf):
+            return DEFAULT_AID
+        num_apps = buf[off + 5]
+        off += 6
+        for _ in range(num_apps):
+            if off + 3 > len(buf):
+                break
+            app_type = buf[off]
+            aid_len = buf[off + 2]
+            off += 3
+            if off + aid_len > len(buf):
+                break
+            aid = buf[off : off + aid_len]
+            off += aid_len
+            # USIM == 2
+            if app_type == 2 and aid_len > 0:
+                return aid
+            # Skip remaining app fields if multiple apps exist
+            if off + 9 <= len(buf):
+                off += 9
+    return DEFAULT_AID
+
+
+def uim_activate_provisioning(uim_port: int, aid: bytes) -> None:
+    with QrtrQmiClient(uim_port) as c:
+        body = tlv(0x01, struct.pack("<BB", 0, 1)) + tlv(0x10, struct.pack("<BB", 1, len(aid)) + aid)
+        tlvs = c.req(0x0038, body)
+        ok, err = result_ok(tlvs)
+        # err=26 is QMI_ERR_NO_EFFECT (already active)
+        if not ok and err != 26:
+            log(f"UIM ChangeProvisioningSession warning: err={err}")
+
+
+def nas_is_registered(nas_port: int) -> bool:
+    with QrtrQmiClient(nas_port) as c:
+        tlvs = c.req(0x0024)
+        ok, _ = result_ok(tlvs)
+        if not ok or 0x01 not in tlvs or len(tlvs[0x01]) < 1:
+            return False
+        # registration_state == 1 (QMI_NAS_REGISTRATION_STATE_REGISTERED)
+        return tlvs[0x01][0] == 1
+
+
+def ensure_online_and_registered(ports: dict[int, int]) -> bool:
+    if not dms_set_online(ports[SVC_DMS]):
+        return False
+    aid = uim_get_slot1_aid(ports[SVC_UIM])
+    uim_activate_provisioning(ports[SVC_UIM], aid)
 
     for _ in range(20):
         if stop_requested:
             return False
-        nas = run_cmd(["qmicli", "-d", "qrtr://3", "--nas-get-serving-system"], timeout=15)
-        if "Registration state: 'registered'" in nas.stdout:
+        if nas_is_registered(ports[SVC_NAS]):
             log("LTE/3GPP registered")
             return True
         sleep_check(3)
@@ -108,7 +249,26 @@ def ensure_online_and_registered() -> bool:
     return False
 
 
-def setup_rmnet_and_wda() -> bool:
+def wda_set_data_format(wda_port: int) -> bool:
+    with QrtrQmiClient(wda_port) as c:
+        body = (
+            tlv(0x11, struct.pack("<I", 2))  # link-layer-protocol: RAW_IP (2)
+            + tlv(0x12, struct.pack("<I", 9))  # ul-protocol: QMAPv5 (9)
+            + tlv(0x13, struct.pack("<I", 9))  # dl-protocol: QMAPv5 (9)
+            + tlv(0x15, struct.pack("<I", 32))  # dl-max-datagrams
+            + tlv(0x16, struct.pack("<I", 32768))  # dl-datagram-max-size
+            + tlv(0x17, struct.pack("<II", 3, MODEM_EP_IFACE))  # PCIe (3), ep_iface
+            + tlv(0x1B, struct.pack("<I", 11))  # ul-max-datagrams
+            + tlv(0x1C, struct.pack("<I", 8192))  # ul-datagram-max-size
+        )
+        tlvs = c.req(0x0020, body)
+        ok, err = result_ok(tlvs)
+        if not ok:
+            log(f"WDA SetDataFormat failed: err={err}")
+        return ok
+
+
+def setup_rmnet_and_wda(wda_port: int) -> bool:
     run_cmd(["ip", "link", "set", MHI_DEV, "up"], check=True)
     run_cmd(["ip", "link", "del", RMNET_DEV], check=False)
     r = run_cmd(
@@ -135,71 +295,13 @@ def setup_rmnet_and_wda() -> bool:
         log(f"ip link add rmnet failed: {r.stderr.strip()}")
         return False
     run_cmd(["ip", "link", "set", RMNET_DEV, "up"], check=True)
-
-    wda = run_cmd(
-        [
-            "qmicli",
-            "-d",
-            "qrtr://3",
-            "--wda-set-data-format="
-            f"link-layer-protocol=raw-ip,ul-protocol=qmapv5,dl-protocol=qmapv5,"
-            f"dl-max-datagrams=32,dl-datagram-max-size=32768,"
-            f"ul-max-datagrams=11,ul-datagram-max-size=8192,"
-            f"ep-type=pcie,ep-iface-number={MODEM_EP_IFACE}",
-        ],
-        timeout=20,
-    )
-    if wda.returncode != 0:
-        log(f"wda-set-data-format failed: {(wda.stderr or wda.stdout).strip()}")
-        return False
-    return True
+    return wda_set_data_format(wda_port)
 
 
-def tlv(t: int, v: bytes) -> bytes:
-    return struct.pack("<BH", t, len(v)) + v
-
-
-def parse_tlvs(buf: bytes) -> dict[int, bytes]:
-    res: dict[int, bytes] = {}
-    i = 0
-    while i + 3 <= len(buf):
-        t, l = struct.unpack_from("<BH", buf, i)
-        res[t] = buf[i + 3 : i + 3 + l]
-        i += 3 + l
-    return res
-
-
-class QrtrWdsSession:
+class QrtrWdsSession(QrtrQmiClient):
     def __init__(self, port: int):
-        self.port = port
-        self.sock = socket.socket(AF_QRTR, socket.SOCK_DGRAM)
-        self.sock.settimeout(15.0)
-        self.txn = 0
+        super().__init__(port)
         self.pkt_handle: int | None = None
-
-    def close(self) -> None:
-        try:
-            self.sock.close()
-        except Exception:
-            pass
-
-    def req(self, msg_id: int, body: bytes = b"") -> dict[int, bytes]:
-        self.txn = (self.txn + 1) & 0xFFFF or 1
-        pkt = struct.pack("<BHHH", 0x00, self.txn, msg_id, len(body)) + body
-        self.sock.sendto(pkt, (3, self.port))
-        while True:
-            data, _ = self.sock.recvfrom(4096)
-            if len(data) < 7:
-                continue
-            _flags, r_txn, r_msg, r_len = struct.unpack_from("<BHHH", data, 0)
-            if r_txn == self.txn and r_msg == msg_id:
-                return parse_tlvs(data[7 : 7 + r_len])
-
-    @staticmethod
-    def result_ok(tlvs: dict[int, bytes]) -> tuple[bool, int]:
-        r = tlvs.get(0x02, b"\x01\x00\x00\x00")
-        status, err = struct.unpack("<HH", r[:4])
-        return status == 0, err
 
     def bind_mux(self) -> bool:
         tlvs = self.req(
@@ -207,7 +309,7 @@ class QrtrWdsSession:
             tlv(0x10, struct.pack("<II", 3, MODEM_EP_IFACE))
             + tlv(0x11, struct.pack("<B", MODEM_MUX_ID)),
         )
-        ok, err = self.result_ok(tlvs)
+        ok, err = result_ok(tlvs)
         if not ok:
             log(f"BIND_MUX_DATA_PORT failed: err={err}")
         return ok
@@ -223,11 +325,15 @@ class QrtrWdsSession:
 
         for label, body in attempts:
             tlvs = self.req(0x0020, body)
-            ok, err = self.result_ok(tlvs)
+            ok, err = result_ok(tlvs)
             if ok:
                 if 0x01 in tlvs and len(tlvs[0x01]) >= 4:
                     self.pkt_handle = struct.unpack("<I", tlvs[0x01][:4])[0]
-                log(f"START_NETWORK({label}) OK handle={self.pkt_handle:#x}" if self.pkt_handle else f"START_NETWORK({label}) OK")
+                log(
+                    f"START_NETWORK({label}) OK handle={self.pkt_handle:#x}"
+                    if self.pkt_handle
+                    else f"START_NETWORK({label}) OK"
+                )
                 return True
             log(f"START_NETWORK({label}) failed: err={err}")
         return False
@@ -243,7 +349,7 @@ class QrtrWdsSession:
 
     def get_current_settings(self) -> dict[str, str] | None:
         tlvs = self.req(0x002D, tlv(0x10, struct.pack("<I", 0xFFFF)))
-        ok, err = self.result_ok(tlvs)
+        ok, err = result_ok(tlvs)
         if not ok:
             log(f"GET_CURRENT_SETTINGS failed: err={err}")
             return None
@@ -257,10 +363,9 @@ class QrtrWdsSession:
 
     def is_connected(self) -> bool:
         tlvs = self.req(0x0022)
-        ok, _ = self.result_ok(tlvs)
+        ok, _ = result_ok(tlvs)
         if not ok or 0x01 not in tlvs or len(tlvs[0x01]) < 1:
             return False
-        # QMI_WDS_CONNECTION_STATUS_CONNECTED == 2
         return tlvs[0x01][0] == 2
 
 
@@ -316,15 +421,31 @@ def main() -> int:
                 sleep_check(2)
             continue
 
-        wds_port = wait_for_modem_ready()
-        if wds_port is None or stop_requested:
+        ports = wait_for_modem_ready()
+        if ports is None or stop_requested:
             break
 
-        if not ensure_online_and_registered() or not setup_rmnet_and_wda():
-            sleep_check(10)
+        try:
+            if not ensure_online_and_registered(ports):
+                sleep_check(5)
+                continue
+        except Exception as exc:
+            log(f"modem init error: {exc}")
+            sleep_check(5)
             continue
 
-        sess = QrtrWdsSession(wds_port)
+        kick_modemmanager_if_needed()
+
+        try:
+            if not setup_rmnet_and_wda(ports[SVC_WDA]):
+                sleep_check(5)
+                continue
+        except Exception as exc:
+            log(f"modem init error: {exc}")
+            sleep_check(5)
+            continue
+
+        sess = QrtrWdsSession(ports[SVC_WDS])
         stopped_by_wwan = False
         try:
             if not sess.bind_mux() or not sess.start_network():

@@ -55,6 +55,19 @@ if [ -f "$ROOT/initramfs/charge-gui/lemonades-charge-gui" ]; then
 	cp "$ROOT/initramfs/charge-gui/lemonades-charge-gui" "$TMP/usr/share/lemonades/lemonades-charge-gui"
 	chmod 755 "$TMP/usr/share/lemonades/lemonades-charge-gui"
 fi
+if [ -d "$ROOT/scripts/modem" ]; then
+	mkdir -p "$TMP/usr/share/lemonades/modem"
+	for f in sahara_fw_loader.py lemonades-sdx55-modem.sh lemonades-4g-data.py; do
+		if [ -f "$ROOT/scripts/modem/$f" ]; then
+			cp "$ROOT/scripts/modem/$f" "$TMP/usr/share/lemonades/modem/$f"
+			chmod 755 "$TMP/usr/share/lemonades/modem/$f"
+		fi
+	done
+	if [ -f "$ROOT/scripts/modem/78-mm-lemonades-sdx55m.rules" ]; then
+		cp "$ROOT/scripts/modem/78-mm-lemonades-sdx55m.rules" "$TMP/usr/share/lemonades/modem/78-mm-lemonades-sdx55m.rules"
+		chmod 644 "$TMP/usr/share/lemonades/modem/78-mm-lemonades-sdx55m.rules"
+	fi
+fi
 if compgen -G "$ROOT/initramfs/bin/*" >/dev/null; then
 	for f in "$ROOT"/initramfs/bin/*; do
 		case "$f" in *.md) continue ;; esac
